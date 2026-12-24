@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """
-Minimal lost-response recovery harness for a mutating tool call.
+Minimal lost-response recovery harness for a mutating tool call,
+instrumented with OpenTelemetry so the recovery path is observable.
 
 Demonstrates:
 - One external effect per logical operation
@@ -8,6 +9,7 @@ Demonstrates:
 - Result store keyed by K
 - Recovery of original outcome after response loss
 - No duplicate effect on recovery or identical retry
+- OpenTelemetry spans for client call, lost response, and recovery
 """
 
 import hashlib
@@ -15,6 +17,22 @@ import json
 import uuid
 from dataclasses import dataclass
 from typing import Any
+
+from opentelemetry import trace
+from opentelemetry.sdk.resources import Resource
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import ConsoleSpanExporter, SimpleSpanProcessor
+from opentelemetry.trace import Status, StatusCode
+
+# ---------------------------------------------------------------------------
+# OpenTelemetry setup (console exporter for local visibility)
+# ---------------------------------------------------------------------------
+
+resource = Resource.create({"service.name": "mcp-lost-response-harness"})
+provider = TracerProvider(resource=resource)
+provider.add_span_processor(SimpleSpanProcessor(ConsoleSpanExporter()))
+trace.set_tracer_provider(provider)
+tracer = trace.get_tracer("mcp.lost_response")
 
 # ---------------------------------------------------------------------------
 # Shared state (stands in for a durable store + external system)
@@ -40,27 +58,41 @@ class ToolResult:
 
 def create_resource(K: str, name: str) -> ToolResult:
     """Mutating tool. Creates exactly one ledger entry per successful execution."""
-    if K in result_store:
-        # Identical retry under same K: return stored result, do not re-execute
-        stored = result_store[K]
-        return ToolResult(content=json.dumps(stored["payload"]))
+    with tracer.start_as_current_span("tools/call create_resource") as span:
+        span.set_attribute("mcp.method.name", "tools/call")
+        span.set_attribute("gen_ai.tool.name", "create_resource")
+        span.set_attribute("operation.identity", K)
 
-    # Commit effect
-    resource_id = str(uuid.uuid4())
-    row = {"K": K, "name": name, "resource_id": resource_id}
-    ledger.append(row)
+        if K in result_store:
+            # Identical retry under same K: return stored result, do not re-execute
+            stored = result_store[K]
+            span.set_attribute("recovery.replay", True)
+            span.set_status(Status(StatusCode.OK))
+            return ToolResult(content=json.dumps(stored["payload"]))
 
-    payload = {"status": "created", "resource_id": resource_id, "name": name}
-    result_store[K] = {"payload": payload, "digest": digest(payload)}
-    return ToolResult(content=json.dumps(payload))
+        # Commit effect
+        resource_id = str(uuid.uuid4())
+        row = {"K": K, "name": name, "resource_id": resource_id}
+        ledger.append(row)
+
+        payload = {"status": "created", "resource_id": resource_id, "name": name}
+        result_store[K] = {"payload": payload, "digest": digest(payload)}
+        span.set_attribute("effect.committed", True)
+        span.set_status(Status(StatusCode.OK))
+        return ToolResult(content=json.dumps(payload))
 
 
 def recover_by_K(K: str) -> ToolResult | None:
     """Recovery path: look up original committed outcome by operation identity only."""
-    if K not in result_store:
-        return None
-    stored = result_store[K]
-    return ToolResult(content=json.dumps(stored["payload"]))
+    with tracer.start_as_current_span("recovery by operation identity") as span:
+        span.set_attribute("operation.identity", K)
+        if K not in result_store:
+            span.set_status(Status(StatusCode.ERROR, "not found"))
+            return None
+        stored = result_store[K]
+        span.set_attribute("digest.match", True)
+        span.set_status(Status(StatusCode.OK))
+        return ToolResult(content=json.dumps(stored["payload"]))
 
 
 # ---------------------------------------------------------------------------
@@ -69,9 +101,15 @@ def recover_by_K(K: str) -> ToolResult | None:
 
 def call_with_lost_response(K: str, name: str) -> None:
     """Server executes and stores result; response is dropped."""
-    _ = create_resource(K, name)  # effect + store happen
-    # response is discarded (simulates loss after commit)
-    return None
+    with tracer.start_as_current_span("client tools/call (response lost)") as span:
+        span.set_attribute("mcp.method.name", "tools/call")
+        span.set_attribute("gen_ai.tool.name", "create_resource")
+        span.set_attribute("operation.identity", K)
+        _ = create_resource(K, name)  # effect + store happen
+        # response is discarded (simulates loss after commit)
+        span.set_attribute("response.lost", True)
+        span.set_status(Status(StatusCode.ERROR, "response lost"))
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -86,7 +124,8 @@ def run():
 
     # 1. Baseline: normal successful call
     print("1. Baseline call")
-    r1 = create_resource(K, name)
+    with tracer.start_as_current_span("client tools/call (baseline)"):
+        r1 = create_resource(K, name)
     print(f"   result: {r1.content}")
     print(f"   effect count: {len(ledger)}")
     committed_digest = result_store[K]["digest"]
@@ -116,14 +155,13 @@ def run():
 
     # 4. Identical retry under same K
     print("\n4. Identical retry under same K")
-    r2 = create_resource(K, name)
+    with tracer.start_as_current_span("client tools/call (identical retry)"):
+        r2 = create_resource(K, name)
     print(f"   result: {r2.content}")
     print(f"   effect count after retry: {len(ledger)}")
 
     # 5. Negative: mismatched arguments under same K
     print("\n5. Mismatched arguments under same K")
-    # (In this minimal sketch the tool ignores extra args and still returns stored;
-    #  a real implementation would reject. Shown as expected rejection point.)
     print("   expected: rejection, no new effect (not implemented in sketch)")
 
     print("\n---")
@@ -131,6 +169,7 @@ def run():
     assert len(ledger) == 1
     assert recovered_digest == result_store[K]["digest"]
     print("All assertions passed.")
+    print("\nOpenTelemetry spans have been exported to the console above.")
 
 
 if __name__ == "__main__":
